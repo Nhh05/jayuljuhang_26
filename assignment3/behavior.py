@@ -8,6 +8,7 @@ from signal_stop import SignalStop
 
 
 class FollowBehavior:
+    MAX_CRUISE_SPEED_KMH = 80.0
     CHANGE_PREVIEW_S = 2.0
     CHANGE_HALF_WIDTH_M = 1.25
     CHANGE_FRONT_GAP_M = 3.0
@@ -102,8 +103,12 @@ class FollowBehavior:
         steer = np.clip(math.atan(3.24 * curvature) * 30 / 0.4, -30, 30)
         # 앞쪽 커브도 속도 계획에 반영해 진입 전에 감속합니다.
         road_curvature = upcoming_turn / 7.0
-        speed_curvature = max(abs(curvature), road_curvature, 0.01)
-        cruise_speed = float(np.clip(3.6 * math.sqrt(1.8 / speed_curvature), 9, 30))
+        lateral_acceleration = 1.8
+        min_speed_curvature = lateral_acceleration / (self.MAX_CRUISE_SPEED_KMH / 3.6) ** 2
+        speed_curvature = max(abs(curvature), road_curvature, min_speed_curvature)
+        cruise_speed = float(np.clip(
+            3.6 * math.sqrt(lateral_acceleration / speed_curvature), 9, self.MAX_CRUISE_SPEED_KMH
+        ))
 
         target_speed = cruise_speed
         if self.state == 'follow':
