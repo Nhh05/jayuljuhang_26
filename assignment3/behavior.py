@@ -8,12 +8,9 @@ from signal_stop import SignalStop
 
 
 class FollowBehavior:
-    MAX_CRUISE_SPEED_KMH = 80.0
-    MAX_LANE_CHANGE_SPEED_KMH = 40.0
-    CHANGE_PREVIEW_S = 2.0
-    CHANGE_HALF_WIDTH_M = 1.25
-    CHANGE_FRONT_GAP_M = 3.0
-    CHANGE_VEHICLE_LENGTH_M = 5.0
+    MAX_CRUISE_SPEED_KMH = 70.0
+    LANE_CHANGE_PREDICTION_S = 2.0
+    VEHICLE_LOOKAHEAD_M = 60.0
 
     def __init__(self):
         self.camera = Camera()
@@ -21,6 +18,8 @@ class FollowBehavior:
         self.lane_side = None
         self.state = 'cruise'
         self.clear_frames = 0
+        self.previous_vehicles = []
+        self.vehicle_frame_time = None
 
     @staticmethod
     def lane_center(lines, side):
@@ -38,18 +37,30 @@ class FollowBehavior:
 
     def command(self, road, boxes, speed_kmh, debug_metrics=None, *, frame_time=0.0):
         lines = road['lines']
+        divider = lines[1]
         if self.lane_side is None:
             # d0가 양수면 자차는 중앙선 왼쪽에 있습니다.
             self.lane_side = -1 if road['d0'] > 0.3 else 1
         lane = self.lane_center(lines, self.lane_side)
-        upcoming_turn = self.upcoming_turn(lines[1])
+        upcoming_turn = self.upcoming_turn(divider)
+        planning_lines = lines
+        if upcoming_turn < math.radians(8):
+            headings = np.arctan2(np.diff(divider[20:, 0]), np.diff(divider[20:, 1]))
+            if np.all(np.abs(headings) < math.radians(12)):
+                # 거의 직선인 구간에서는 차로 끝의 진행 방향으로 인식 범위를 연장합니다.
+                direction = (lines[:, -1] - lines[:, -5]) / 4.0
+                steps = np.arange(1, 81)[None, :, None]
+                planning_lines = np.concatenate((lines, lines[:, -1:] + direction[:, None] * steps), axis=1)
+        planning_divider = planning_lines[1]
+        planning_lane = self.lane_center(planning_lines, self.lane_side)
         vehicles = self.vehicle_positions(boxes)
-        distance = self.lead_distance(lane, vehicles)
+        tracked_vehicles = self.track_vehicles(vehicles, frame_time)
+        distance = self.lead_distance(planning_lane, vehicles, divider=planning_divider, side=self.lane_side)
         approach_distance = max(9.0, speed_kmh / 3.6 * 1.5 + 4.0)
-        change_preview_m = self.MAX_LANE_CHANGE_SPEED_KMH / 3.6 * self.CHANGE_PREVIEW_S
-        change_distance = max(change_preview_m + self.CHANGE_FRONT_GAP_M, speed_kmh / 3.6 * 2.5 + 5.0)
+        change_distance = max(15.0, speed_kmh / 3.6 * 3.0 + 5.0)
         release_distance = approach_distance + 3.0
         signal_speed = self.signal.speed_limit(boxes, speed_kmh, frame_time)
+        target_speed = min(self.MAX_CRUISE_SPEED_KMH, signal_speed)
         if debug_metrics is not None:
             debug_metrics.update(signal_m=self.signal.distance, signal_wait=self.signal.waiting)
 
@@ -64,30 +75,35 @@ class FollowBehavior:
                 self.state = 'cruise'
 
             other_lane = self.lane_center(lines, -self.lane_side)
+            planning_other_lane = self.lane_center(planning_lines, -self.lane_side)
             clearance = min(28.0, max(17.0, change_distance + 4.0))
-            other_distance = self.lead_distance(other_lane, vehicles, lateral_margin=1.5)
+            other_distance = self.lead_distance(
+                planning_other_lane, vehicles, lateral_margin=1.5,
+                divider=planning_divider, side=-self.lane_side,
+            )
+            predicted_gap = self.lead_distance(
+                planning_other_lane, tracked_vehicles, lateral_margin=1.5,
+                divider=planning_divider, side=-self.lane_side,
+                prediction_time=self.LANE_CHANGE_PREDICTION_S,
+            )
             if debug_metrics is not None:
                 debug_metrics.update(lead_m=round(distance, 2), adjacent_m=round(other_distance, 2),
+                                     adjacent_predicted_m=round(predicted_gap, 2),
                                      change_trigger_m=round(change_distance, 2),
                                      turn_deg=round(math.degrees(upcoming_turn), 1))
             can_change = (
                 distance < change_distance
                 and math.isinf(signal_speed)
                 and other_distance > clearance
+                and predicted_gap > clearance
                 and upcoming_turn < math.radians(26)
             )
-            if debug_metrics is not None:
-                debug_metrics['change_path_clear'] = None
-            if can_change:
-                can_change = self.change_path_clear(lines, lane, other_lane, vehicles, change_preview_m)
-                if debug_metrics is not None:
-                    debug_metrics['change_path_clear'] = can_change
             self.clear_frames = self.clear_frames + 1 if can_change else 0
             if self.clear_frames >= 4:
                 self.lane_side = -self.lane_side
                 self.state = 'lane_change'
                 self.clear_frames = 0
-                lane, distance = other_lane, other_distance
+                lane = other_lane
 
         # 곡선의 앞쪽 점을 조향 목표로 삼되 급커브에서도 앞쪽 점만 씁니다.
         lookahead = float(np.clip(4.5 + speed_kmh / 12, 5, 8))
@@ -98,74 +114,12 @@ class FollowBehavior:
             lookahead -= float(np.clip(upcoming_turn / math.radians(22), 0, 1)) * 2.0
         ahead = lane[lane[:, 1] > 1.7]
         if not len(ahead):
-            return [0.0, min(5.0, signal_speed)]
-        # 감속으로 목표 거리가 바뀔 때 조향 목표가 샘플 사이에서 갑자기 이동하지 않게 합니다.
-        closest = int(np.argmin(np.abs(ahead[:, 1] - lookahead)))
-        x, y = ahead[closest]
-        for neighbor in ahead[max(0, closest - 1):closest + 2]:
-            next_x, next_y = neighbor
-            if (y < lookahead < next_y) or (next_y < lookahead < y):
-                fraction = (lookahead - y) / (next_y - y)
-                x += fraction * (next_x - x)
-                y = lookahead
-                break
+            return [0.0, target_speed]
+        x, y = ahead[np.argmin(np.abs(ahead[:, 1] - lookahead))]
         rear_to_target = y + 1.64
         curvature = 2 * x / (x * x + rear_to_target * rear_to_target)
         steer = np.clip(math.atan(3.24 * curvature) * 30 / 0.4, -30, 30)
-        # 앞쪽 커브도 속도 계획에 반영해 진입 전에 감속합니다.
-        road_curvature = upcoming_turn / 7.0
-        lateral_acceleration = 1.8
-        min_speed_curvature = lateral_acceleration / (self.MAX_CRUISE_SPEED_KMH / 3.6) ** 2
-        speed_curvature = max(abs(curvature), road_curvature, min_speed_curvature)
-        cruise_speed = float(np.clip(
-            3.6 * math.sqrt(lateral_acceleration / speed_curvature), 9, self.MAX_CRUISE_SPEED_KMH
-        ))
-
-        target_speed = cruise_speed
-        if self.state == 'follow':
-            target_speed = min(cruise_speed, max(0.0, (distance - 4.5) * 2.0))
-        elif self.state == 'lane_change':
-            # 옆으로 충분히 이동하기 전에는 기존 차로의 앞차도 고려합니다.
-            previous_lane = self.lane_center(lines, -self.lane_side)
-            if road['d0'] * self.lane_side > -0.8:
-                distance = min(distance, self.lead_distance(previous_lane, vehicles))
-            target_speed = min(cruise_speed, self.MAX_LANE_CHANGE_SPEED_KMH, max(0.0, (distance - 3.7) * 2.5))
-        target_speed = min(target_speed, signal_speed)
-        if debug_metrics is not None:
-            debug_metrics.update(cruise_kmh=round(cruise_speed, 2), target_kmh=round(target_speed, 2),
-                                 steer_deg=round(float(steer), 2), lookahead_m=round(float(y), 2))
         return [float(steer), target_speed]
-
-    @classmethod
-    def change_path_clear(cls, lines, lane, other_lane, vehicles, length):
-        forward = np.linspace(0.0, length, math.ceil(length / 0.25) + 1)
-        left, _, right = lines
-        for line in (left, right, lane, other_lane):
-            if (not np.isfinite(line).all() or line[0, 1] > 0.0 or line[-1, 1] < length
-                    or np.any(np.diff(line[:, 1]) <= 0.0)):
-                return False
-
-        current_x = np.interp(forward, lane[:, 1], lane[:, 0])
-        target_x = np.interp(forward, other_lane[:, 1], other_lane[:, 0])
-        progress = forward / length
-        blend = progress**2 * (3.0 - 2.0 * progress)
-        path_x = (current_x - current_x[0]) * (1.0 - blend) + target_x * blend
-        path_left = path_x - cls.CHANGE_HALF_WIDTH_M
-        path_right = path_x + cls.CHANGE_HALF_WIDTH_M
-        if np.any(path_left < np.interp(forward, left[:, 1], left[:, 0])) or np.any(
-            path_right > np.interp(forward, right[:, 1], right[:, 0])
-        ):
-            return False
-
-        for x_min, x_max, y in vehicles:
-            # 검출한 차량 후면부터 차체 길이만큼의 구간을 장애물로 봅니다.
-            longitudinal_overlap = (forward <= y + cls.CHANGE_VEHICLE_LENGTH_M) & (
-                y <= forward + cls.CHANGE_FRONT_GAP_M
-            )
-            overlaps = (x_min <= path_right) & (x_max >= path_left)
-            if np.any(longitudinal_overlap & overlaps):
-                return False
-        return True
 
     def vehicle_positions(self, boxes):
         positions = []
@@ -179,16 +133,58 @@ class FollowBehavior:
             # 픽셀 박스 하단을 지면에 투영해 앞차 후면 위치를 근사합니다.
             x_min, y = points[0]
             x_max = points[1, 0]
-            if not 1.2 < y < 30:
+            if not 1.2 < y < self.VEHICLE_LOOKAHEAD_M:
                 continue
             positions.append((x_min, x_max, y))
         return positions
 
+    def track_vehicles(self, vehicles, frame_time):
+        previous_time = self.vehicle_frame_time
+        self.vehicle_frame_time = frame_time
+        dt = frame_time - previous_time if previous_time is not None else 0.0
+        tracked = [(*vehicle, None) for vehicle in vehicles]
+        if 0.0 < dt <= 0.5:
+            candidates = []
+            for index, (left, right, y) in enumerate(vehicles):
+                for previous_index, (old_left, old_right, old_y, relative_speed) in enumerate(self.previous_vehicles):
+                    dx = abs((left + right - old_left - old_right) / 2)
+                    expected_y = old_y + (relative_speed or 0.0) * dt
+                    dy = abs(y - expected_y)
+                    if dx < 0.8 and dy < 0.6 + 15.0 * dt:
+                        candidates.append((math.hypot(dx, dy), index, previous_index))
+            matched_previous = set()
+            for _, index, previous_index in sorted(candidates):
+                if tracked[index][3] is not None or previous_index in matched_previous:
+                    continue
+                left, right, y = vehicles[index]
+                _, _, old_y, old_speed = self.previous_vehicles[previous_index]
+                measured_speed = (y - old_y) / dt
+                if old_speed is not None:
+                    weight = dt / (0.25 + dt)
+                    measured_speed = old_speed + weight * (measured_speed - old_speed)
+                tracked[index] = (left, right, y, measured_speed)
+                matched_previous.add(previous_index)
+        self.previous_vehicles = tracked
+        return tracked
+
     @staticmethod
-    def lead_distance(lane, vehicles, lateral_margin=1.25):
+    def lead_distance(lane, vehicles, lateral_margin=1.25, *, divider, side, prediction_time=0.0):
         distance = math.inf
-        for x_min, x_max, y in vehicles:
+        for vehicle in vehicles:
+            x_min, x_max, y = vehicle[:3]
+            divider_x = divider[np.argmin(np.abs(divider[:, 1] - y)), 0]
+            vehicle_center_x = (x_min + x_max) / 2
+            center_offset = (vehicle_center_x - divider_x) * side
+            if center_offset < 0.0:
+                # 중심선 근처에서는 박스가 현재 차로 안쪽까지 들어올 때만 양쪽에 반영합니다.
+                inside_edge = x_max if side > 0 else x_min
+                intrusion = (inside_edge - divider_x) * side
+                if center_offset < -0.25 or intrusion < 0.9:
+                    continue
             lane_x, lane_y = lane[np.argmin(np.abs(lane[:, 1] - y))]
             if abs(lane_y - y) < 1.5 and x_min <= lane_x + lateral_margin and x_max >= lane_x - lateral_margin:
-                distance = min(distance, float(y))
+                gap = float(y)
+                if prediction_time and vehicle[3] is not None:
+                    gap = max(0.0, gap + min(0.0, vehicle[3]) * prediction_time)
+                distance = min(distance, gap)
         return distance
