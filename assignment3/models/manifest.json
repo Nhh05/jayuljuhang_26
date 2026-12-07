@@ -1,0 +1,72 @@
+{
+ "schema": 1,
+ "models": {
+  "lane_seg": {
+   "file": "lane_seg.onnx",
+   "imgsz": [
+    192,
+    320
+   ],
+   "task": "semantic",
+   "names": {
+    "0": "lane_marking"
+   },
+   "sha256": "d8f0b1b3543a13a985783e0957f0d805b4865f3433cf90817a585b50d4275c14"
+  },
+  "detector": {
+   "file": "detector.onnx",
+   "imgsz": [
+    384,
+    640
+   ],
+   "task": "detect",
+   "head": "one2many",
+   "output": "(1, 4+nc, 5040) xywh letterbox px + per-class scores; class-aware NMS iou 0.5, conf 0.25",
+   "names": {
+    "0": "delivery_motorcycle",
+    "1": "sport_motorcycle",
+    "2": "sedan",
+    "3": "suv",
+    "4": "cargo_truck",
+    "5": "tour_bus",
+    "6": "container_trailer",
+    "7": "traffic_light_red",
+    "8": "traffic_light_green"
+   },
+   "sha256": "5362b782be909a0f3e8ed6f0a2a1f1e5d1a84558896e08f28a15049318aa0748"
+  },
+  "lane_memory": {
+   "file": "lane_memory.onnx",
+   "train_step": 38000,
+   "memory_shape": [
+    1,
+    64,
+    96,
+    60
+   ],
+   "n_knots": 17,
+   "sha256": "0d2d2260ff88a696980988a19a0acba09457ebaf366db34c31c037b40311bd0a",
+   "inputs": {
+    "lane_mask": "(1,1,180,320) float 0/1",
+    "vehicle_mask": "(1,1,180,320) float 0/1 from vehicle boxes",
+    "memory": "previous memory_out (zeros after reset)",
+    "motion": "[cx,cy,theta] current hull frame in previous frame"
+   }
+  }
+ },
+ "preprocess": {
+  "lane_seg": "RGB uint8 (180,320) -> pad 6 rows top/bottom with 114 -> /255 -> NCHW",
+  "detector": "RGB -> resize x2 (INTER_LINEAR) to 640x360 -> pad 12 rows top/bottom with 114 -> /255 -> NCHW",
+  "detector_output": "one2many raw -> conf>0.25 -> class-aware greedy NMS (IoU 0.5, max 300) -> x/2, (y-12)/2 camera px"
+ },
+ "parity": {
+  "frames": 1090,
+  "lane_seg_iou_mean": 0.9999996375222471,
+  "lane_seg_iou_min": 0.9996048992493086,
+  "detector_count_mismatch_frames": 0.0,
+  "detector_matched_iou_mean": 0.9999995519961205,
+  "detector_class_agreement": 1.0,
+  "lane_memory_line_err_max_m": 0.0033153732112847223,
+  "lane_memory_line_err_p99_m": 0.0021636572266395754
+ }
+}
