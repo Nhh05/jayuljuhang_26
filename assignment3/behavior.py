@@ -9,6 +9,7 @@ from signal_stop import SignalStop
 
 class FollowBehavior:
     MAX_CRUISE_SPEED_KMH = 80.0
+    MAX_LANE_CHANGE_SPEED_KMH = 40.0
     CHANGE_PREVIEW_S = 2.0
     CHANGE_HALF_WIDTH_M = 1.25
     CHANGE_FRONT_GAP_M = 3.0
@@ -45,7 +46,8 @@ class FollowBehavior:
         vehicles = self.vehicle_positions(boxes)
         distance = self.lead_distance(lane, vehicles)
         approach_distance = max(9.0, speed_kmh / 3.6 * 1.5 + 4.0)
-        change_distance = max(15.0, speed_kmh / 3.6 * 2.5 + 5.0)
+        change_preview_m = self.MAX_LANE_CHANGE_SPEED_KMH / 3.6 * self.CHANGE_PREVIEW_S
+        change_distance = max(change_preview_m + self.CHANGE_FRONT_GAP_M, speed_kmh / 3.6 * 2.5 + 5.0)
         release_distance = approach_distance + 3.0
         signal_speed = self.signal.speed_limit(boxes, speed_kmh, frame_time)
         if debug_metrics is not None:
@@ -77,7 +79,7 @@ class FollowBehavior:
             if debug_metrics is not None:
                 debug_metrics['change_path_clear'] = None
             if can_change:
-                can_change = self.change_path_clear(lines, lane, other_lane, vehicles, speed_kmh)
+                can_change = self.change_path_clear(lines, lane, other_lane, vehicles, change_preview_m)
                 if debug_metrics is not None:
                     debug_metrics['change_path_clear'] = can_change
             self.clear_frames = self.clear_frames + 1 if can_change else 0
@@ -97,7 +99,16 @@ class FollowBehavior:
         ahead = lane[lane[:, 1] > 1.7]
         if not len(ahead):
             return [0.0, min(5.0, signal_speed)]
-        x, y = ahead[np.argmin(np.abs(ahead[:, 1] - lookahead))]
+        # 감속으로 목표 거리가 바뀔 때 조향 목표가 샘플 사이에서 갑자기 이동하지 않게 합니다.
+        closest = int(np.argmin(np.abs(ahead[:, 1] - lookahead)))
+        x, y = ahead[closest]
+        for neighbor in ahead[max(0, closest - 1):closest + 2]:
+            next_x, next_y = neighbor
+            if (y < lookahead < next_y) or (next_y < lookahead < y):
+                fraction = (lookahead - y) / (next_y - y)
+                x += fraction * (next_x - x)
+                y = lookahead
+                break
         rear_to_target = y + 1.64
         curvature = 2 * x / (x * x + rear_to_target * rear_to_target)
         steer = np.clip(math.atan(3.24 * curvature) * 30 / 0.4, -30, 30)
@@ -118,13 +129,15 @@ class FollowBehavior:
             previous_lane = self.lane_center(lines, -self.lane_side)
             if road['d0'] * self.lane_side > -0.8:
                 distance = min(distance, self.lead_distance(previous_lane, vehicles))
-            target_speed = min(cruise_speed, 20.0, max(0.0, (distance - 3.7) * 2.5))
-        return [float(steer), min(target_speed, signal_speed)]
+            target_speed = min(cruise_speed, self.MAX_LANE_CHANGE_SPEED_KMH, max(0.0, (distance - 3.7) * 2.5))
+        target_speed = min(target_speed, signal_speed)
+        if debug_metrics is not None:
+            debug_metrics.update(cruise_kmh=round(cruise_speed, 2), target_kmh=round(target_speed, 2),
+                                 steer_deg=round(float(steer), 2), lookahead_m=round(float(y), 2))
+        return [float(steer), target_speed]
 
     @classmethod
-    def change_path_clear(cls, lines, lane, other_lane, vehicles, speed_kmh):
-        # 기존 변경 속도 상한인 20 km/h를 기준으로 합류 구간을 미리 검사합니다.
-        length = max(6.0, min(speed_kmh, 20.0) / 3.6 * cls.CHANGE_PREVIEW_S)
+    def change_path_clear(cls, lines, lane, other_lane, vehicles, length):
         forward = np.linspace(0.0, length, math.ceil(length / 0.25) + 1)
         left, _, right = lines
         for line in (left, right, lane, other_lane):
